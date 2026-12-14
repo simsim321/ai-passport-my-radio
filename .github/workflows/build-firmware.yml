@@ -130,14 +130,16 @@ jobs:
           echo "=== build/flash_args ==="
           cat build/flash_args
 
-          if ! (cd build && esptool.py --chip esp32c3 merge_bin -o full.bin @flash_args) 2>&1 | tee /tmp/merge.log; then
-            warn_msg="$(tail -n 20 /tmp/merge.log | tr '\n' ' ' | cut -c1-800)"
-            echo "::warning::esptool.py merge_bin failed (${warn_msg}); trying idf.py merge-bin"
-            if ! idf.py merge-bin -o "$GITHUB_WORKSPACE/build/full.bin" 2>&1 | tee /tmp/idf-merge.log; then
-              err_msg="$(tail -n 20 /tmp/idf-merge.log | tr '\n' ' ' | cut -c1-800)"
-              echo "::error::idf.py merge-bin failed: ${err_msg}"
-              exit 1
-            fi
+          # CONFIG_ESPTOOLPY_HEADER_FLASHSIZE_UPDATE=y writes "--flash_size detect" into flash_args,
+          # which is only valid for online write_flash; offline merge_bin requires an explicit flash size.
+          sed -E 's/--flash[_-]size[[:space:]]+detect/--flash_size 8MB/g' build/flash_args > build/merge_flash_args
+          echo "=== build/merge_flash_args ==="
+          cat build/merge_flash_args
+
+          if ! (cd build && esptool.py --chip esp32c3 merge_bin -o full.bin @merge_flash_args) 2>&1 | tee /tmp/merge.log; then
+            err_msg="$(tail -n 20 /tmp/merge.log | tr '\n' ' ' | cut -c1-800)"
+            echo "::error::esptool.py merge_bin failed: ${err_msg}"
+            exit 1
           fi
 
           cd build
