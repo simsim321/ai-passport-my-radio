@@ -54,42 +54,38 @@ jobs:
             echo "=== Probing: $name ==="
             echo "URL: $url"
 
-            # Live streams never terminate on their own, so exit code 28 (max-time) is expected.
-            curl_rc=0
-            curl -sSL --connect-timeout 10 --max-time 6 \
-              -A "AI-Passport-Radio/1.1.1" \
-              -H "Icy-MetaData: 0" \
-              -H "Accept: audio/aac,audio/mpeg,*/*" \
-              -D "$hdr" \
-              -o "$sample" \
-              "$url" || curl_rc=$?
+            ok=0
+            for attempt in 1 2 3; do
+              rm -f "$hdr" "$sample"
+              # Stop as soon as 32 KiB of live audio is captured, allowing up to 15s for redirects + TLS + first audio chunk.
+              set +o pipefail
+              curl -sSL --connect-timeout 10 --max-time 15 \
+                -A "AI-Passport-Radio/1.1.1" \
+                -H "Icy-MetaData: 0" \
+                -H "Accept: audio/aac,audio/mpeg,*/*" \
+                -D "$hdr" \
+                "$url" | head -c 32768 > "$sample" || true
+              set -o pipefail
 
-            if [[ "$curl_rc" -ne 0 && "$curl_rc" -ne 28 ]]; then
-              echo "::error::curl failed for $name (rc=$curl_rc)"
+              final_status="$(awk '/^HTTP\//{code=$2} END{print code}' "$hdr" 2>/dev/null || true)"
+              content_type="$(awk 'BEGIN{IGNORECASE=1} /^content-type:/{ct=$0} END{print ct}' "$hdr" 2>/dev/null | tr -d '\r' || true)"
+              size="$(stat -c%s "$sample" 2>/dev/null || echo 0)"
+              echo "Attempt $attempt: HTTP status=${final_status:-none} | ${content_type:-none} | sampled bytes=$size"
+
+              if [[ -n "$final_status" && "$final_status" -ge 200 && "$final_status" -lt 300 && "$size" -ge 4096 ]]; then
+                probe_out="$(ffprobe -v error -show_entries stream=codec_type,codec_name,sample_rate,channels -of default=noprint_wrappers=1 "$sample" 2>&1 || true)"
+                echo "$probe_out"
+                if grep -q '^codec_type=audio$' <<<"$probe_out"; then
+                  ok=1
+                  break
+                fi
+              fi
+              sleep 2
+            done
+
+            if [[ "$ok" -ne 1 ]]; then
+              echo "::error::Stream verification failed for $name after 3 attempts"
               cat "$hdr" || true
-              exit 1
-            fi
-
-            final_status="$(awk '/^HTTP\//{code=$2} END{print code}' "$hdr")"
-            content_type="$(awk 'BEGIN{IGNORECASE=1} /^content-type:/{ct=$0} END{print ct}' "$hdr" | tr -d '\r')"
-            size="$(stat -c%s "$sample" 2>/dev/null || echo 0)"
-            echo "HTTP status: $final_status | $content_type | sampled bytes: $size"
-
-            if [[ -z "$final_status" || "$final_status" -lt 200 || "$final_status" -ge 300 ]]; then
-              echo "::error::Unexpected HTTP status '$final_status' for $name"
-              cat "$hdr"
-              exit 1
-            fi
-
-            if [[ "$size" -lt 4096 ]]; then
-              echo "::error::Sample too small ($size bytes) for $name"
-              exit 1
-            fi
-
-            probe_out="$(ffprobe -v error -show_entries stream=codec_type,codec_name,sample_rate,channels -of default=noprint_wrappers=1 "$sample")"
-            echo "$probe_out"
-            if ! grep -q '^codec_type=audio$' <<<"$probe_out"; then
-              echo "::error::ffprobe did not detect an audio stream for $name"
               exit 1
             fi
           done
