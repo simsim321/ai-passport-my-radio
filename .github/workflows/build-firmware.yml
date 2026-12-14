@@ -174,9 +174,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          ls -laR release-assets
+          FULL_BIN="$(find release-assets -type f -name 'full.bin' | head -n 1)"
+          SHA_FILE="$(find release-assets -type f -name 'full.bin.sha256' | head -n 1)"
+          if [[ -z "$FULL_BIN" || -z "$SHA_FILE" ]]; then
+            echo "::error::Missing full.bin or full.bin.sha256 in release-assets"
+            exit 1
+          fi
+
           TAG="latest"
           SHA_SHORT="${GITHUB_SHA::7}"
-          CHECKSUM="$(cat release-assets/full.bin.sha256)"
+          CHECKSUM="$(cat "$SHA_FILE")"
           NOTES=$(cat <<EOF
           FoloToy AI Passport 马来西亚华语网络收音机固件（基于 leo0183/leo-radio 定制）
 
@@ -197,8 +205,8 @@ jobs:
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               --repo "${{ github.repository }}" \
-              release-assets/full.bin \
-              release-assets/full.bin.sha256 \
+              "$FULL_BIN" \
+              "$SHA_FILE" \
               --clobber
             gh release edit "$TAG" \
               --repo "${{ github.repository }}" \
@@ -209,8 +217,8 @@ jobs:
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --target "$GITHUB_SHA" \
-              release-assets/full.bin \
-              release-assets/full.bin.sha256 \
+              "$FULL_BIN" \
+              "$SHA_FILE" \
               --title "AI Passport MY Radio (${SHA_SHORT})" \
               --notes "$NOTES"
           fi
