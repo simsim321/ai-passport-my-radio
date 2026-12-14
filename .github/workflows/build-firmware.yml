@@ -111,7 +111,11 @@ jobs:
           set -u
 
           rm -f sdkconfig
-          idf.py set-target esp32c3
+          if ! idf.py set-target esp32c3 2>&1 | tee /tmp/idf-target.log; then
+            err_msg="$(tail -n 30 /tmp/idf-target.log | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::idf.py set-target failed: ${err_msg}"
+            exit 1
+          fi
 
           echo "Verifying AAC & MP3 decoder config in generated sdkconfig..."
           grep -q '^CONFIG_AUDIO_DECODER_AAC_SUPPORT=y$' sdkconfig
@@ -126,8 +130,17 @@ jobs:
           echo "=== build/flash_args ==="
           cat build/flash_args
 
+          if ! (cd build && esptool.py --chip esp32c3 merge_bin -o full.bin @flash_args) 2>&1 | tee /tmp/merge.log; then
+            warn_msg="$(tail -n 20 /tmp/merge.log | tr '\n' ' ' | cut -c1-800)"
+            echo "::warning::esptool.py merge_bin failed (${warn_msg}); trying idf.py merge-bin"
+            if ! idf.py merge-bin -o "$GITHUB_WORKSPACE/build/full.bin" 2>&1 | tee /tmp/idf-merge.log; then
+              err_msg="$(tail -n 20 /tmp/idf-merge.log | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::idf.py merge-bin failed: ${err_msg}"
+              exit 1
+            fi
+          fi
+
           cd build
-          esptool.py --chip esp32c3 merge_bin -o full.bin $(tr '\n' ' ' < flash_args)
           ls -lh full.bin
           sha256sum full.bin > full.bin.sha256
           cat full.bin.sha256
