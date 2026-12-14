@@ -12,41 +12,50 @@
 #include "radio_ui.h"
 
 #include "decoder/esp_audio_dec_default.h"
+#include "decoder/impl/esp_aac_dec.h"
 #include "simple_dec/esp_audio_simple_dec.h"
 #include "simple_dec/esp_audio_simple_dec_default.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace {
 
 constexpr char kTag[] = "radio_player";
 constexpr std::size_t kInputSize = 1024;
-constexpr std::size_t kOutputSize = 8192;
+constexpr std::size_t kOutputSize = 16384;
 constexpr std::size_t kLevelCount = 18;
 constexpr std::size_t kMaxStations = 10;
 // Consecutive silent failures tolerated before moving to the next station.
 constexpr uint8_t kMaxFailedAttempts = 3;
 
-// These national streams are not tied to one local transmitter, so they carry
-// no dial frequency and the needle spreads them across the scale by position.
+// Default Malaysian Chinese FM radio stations with their real Klang Valley FM
+// frequencies (in 0.1 MHz units) so the tuning dial lands accurately on scale.
 const RadioStation kFallbackStations[] = {
-    {"中国之声", "新闻综合 · 网络直播",
-     "http://lhttp.qingting.fm/live/15318317/64k.mp3", 0},
-    {"怀旧音乐", "经典老歌 · 网络直播",
-     "http://lhttp.qingting.fm/live/4804/64k.mp3", 0},
-    {"清晨音乐", "轻松旋律 · 网络直播",
-     "http://lhttp.qingting.fm/live/4915/64k.mp3", 0},
-    {"两广之声", "粤语音乐 · 网络直播",
-     "http://lhttp.qingting.fm/live/20500149/64k.mp3", 0},
-    {"羊城交通", "城市资讯 · 网络直播",
-     "http://lhttp.qingting.fm/live/1262/64k.mp3", 0},
-    {"第一财经", "财经资讯 · 网络直播",
-     "http://lhttp.qingting.fm/live/276/64k.mp3", 0},
+    {"988 FM", "粤语音乐 · 新闻资讯",
+     "https://playerservices.streamtheworld.com/api/livestream-redirect/988_FMAAC.aac",
+     988},
+    {"MELODY", "经典老歌 · 轻松旋律",
+     "https://stream.rcs.revma.com/2u1n6dtbv4uvv",
+     1030},
+    {"MY FM", "热门音乐 · 网络直播",
+     "https://stream.rcs.revma.com/hc3unrtbv4uvv",
+     1018},
+    {"GOXUAN", "新歌热播 · 城市音乐",
+     "https://stream.rcs.revma.com/xt9nhzsbv4uvv",
+     889},
+    {"Eight FM", "轻松音乐 · 城市资讯",
+     "https://stream.rcs.revma.com/qp0xrd9mtd3vv",
+     881},
+    {"Ai FM", "国语综合 · 新闻资讯",
+     "https://playerservices.streamtheworld.com/api/livestream-redirect/AI_FMAAC.aac",
+     893},
 };
 
 std::atomic<bool> s_network_connected{false};
@@ -206,17 +215,149 @@ std::size_t downmix_to_mono(uint8_t *pcm, std::size_t bytes, uint8_t channels) {
     return frames * sizeof(int16_t);
 }
 
-esp_audio_simple_dec_handle_t open_mp3_decoder() {
-    esp_audio_simple_dec_cfg_t config = {
-        .dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3,
-        .dec_cfg = nullptr,
-        .cfg_size = 0,
-        .use_frame_dec = false,
-    };
+struct StreamHttpContext {
+    char content_type[64];
+};
+
+bool equals_ignore_case(const char *left, const char *right) {
+    if (!left || !right) return false;
+    while (*left && *right) {
+        if (std::tolower(static_cast<unsigned char>(*left)) !=
+            std::tolower(static_cast<unsigned char>(*right))) {
+            return false;
+        }
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+bool contains_ignore_case(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    const std::size_t needle_len = std::strlen(needle);
+    for (const char *p = haystack; *p; ++p) {
+        std::size_t matched = 0;
+        while (matched < needle_len && p[matched] &&
+               std::tolower(static_cast<unsigned char>(p[matched])) ==
+                   std::tolower(static_cast<unsigned char>(needle[matched]))) {
+            ++matched;
+        }
+        if (matched == needle_len) return true;
+    }
+    return false;
+}
+
+esp_err_t stream_http_event_handler(esp_http_client_event_t *evt) {
+    if (!evt || evt->event_id != HTTP_EVENT_ON_HEADER || !evt->user_data ||
+        !evt->header_key || !evt->header_value) {
+        return ESP_OK;
+    }
+    if (equals_ignore_case(evt->header_key, "content-type")) {
+        auto *ctx = static_cast<StreamHttpContext *>(evt->user_data);
+        std::snprintf(ctx->content_type, sizeof(ctx->content_type), "%s",
+                      evt->header_value);
+    }
+    return ESP_OK;
+}
+
+esp_audio_simple_dec_type_t detect_decoder_from_content_type(
+    const char *content_type) {
+    if (!content_type || !content_type[0]) {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+    }
+    if (contains_ignore_case(content_type, "aac") ||
+        contains_ignore_case(content_type, "mp4a")) {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
+    }
+    if (contains_ignore_case(content_type, "mpeg") ||
+        contains_ignore_case(content_type, "mp3")) {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+    }
+    return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+}
+
+esp_audio_simple_dec_type_t detect_decoder_from_url(const char *url) {
+    if (!url || !url[0]) return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+    if (contains_ignore_case(url, ".aac") ||
+        contains_ignore_case(url, "aacp") ||
+        contains_ignore_case(url, "fmaac")) {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
+    }
+    if (contains_ignore_case(url, ".mp3")) {
+        return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+    }
+    return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+}
+
+bool is_adts_header(const uint8_t *data, std::size_t len) {
+    if (!data || len < 7) return false;
+    if (data[0] != 0xFF || (data[1] & 0xF6) != 0xF0) return false;
+    const uint8_t sample_freq_index = (data[2] >> 2) & 0x0F;
+    if (sample_freq_index >= 13) return false;
+    const uint16_t frame_length = static_cast<uint16_t>(
+        ((data[3] & 0x03U) << 11U) | (static_cast<uint16_t>(data[4]) << 3U) |
+        ((data[5] >> 5U) & 0x07U));
+    return frame_length >= 7;
+}
+
+bool is_mp3_header(const uint8_t *data, std::size_t len) {
+    if (!data || len < 4) return false;
+    if (data[0] != 0xFF || (data[1] & 0xE0) != 0xE0) return false;
+    if ((data[1] & 0x18) == 0x08) return false;  // reserved MPEG version
+    if ((data[1] & 0x06) == 0x00) return false;  // layer 00 is reserved (ADTS)
+    if ((data[2] & 0xF0) == 0xF0) return false;  // invalid bitrate
+    if ((data[2] & 0x0C) == 0x0C) return false;  // reserved sample rate
+    return true;
+}
+
+esp_audio_simple_dec_type_t detect_decoder_from_bytes(const uint8_t *data,
+                                                      std::size_t len) {
+    if (!data || len < 4) return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+    std::size_t offset = 0;
+    if (len >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
+        const std::size_t tag_size =
+            10U + ((static_cast<std::size_t>(data[6] & 0x7F) << 21U) |
+                   (static_cast<std::size_t>(data[7] & 0x7F) << 14U) |
+                   (static_cast<std::size_t>(data[8] & 0x7F) << 7U) |
+                   static_cast<std::size_t>(data[9] & 0x7F));
+        if (tag_size + 4 <= len) {
+            offset = tag_size;
+        } else {
+            return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+        }
+    }
+    for (std::size_t i = offset; i + 4 <= len; ++i) {
+        if (is_adts_header(data + i, len - i)) {
+            return ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
+        }
+        if (is_mp3_header(data + i, len - i)) {
+            return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+        }
+    }
+    return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
+}
+
+esp_audio_simple_dec_handle_t open_audio_decoder(
+    esp_audio_simple_dec_type_t dec_type) {
+    esp_aac_dec_cfg_t aac_cfg = {};
+    esp_audio_simple_dec_cfg_t config = {};
+    config.dec_type = dec_type;
+    config.use_frame_dec = false;
+    if (dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_AAC) {
+        aac_cfg.sample_rate = ESP_AUDIO_SAMPLE_RATE_48K;
+        aac_cfg.channel = ESP_AUDIO_MONO;
+        aac_cfg.bits_per_sample = ESP_AUDIO_BIT16;
+        aac_cfg.no_adts_header = false;
+        aac_cfg.aac_plus_enable = true;
+        config.dec_cfg = &aac_cfg;
+        config.cfg_size = sizeof(aac_cfg);
+    }
     esp_audio_simple_dec_handle_t decoder = nullptr;
     const esp_audio_err_t error = esp_audio_simple_dec_open(&config, &decoder);
     if (error != ESP_AUDIO_ERR_OK) {
-        ESP_LOGE(kTag, "MP3 decoder open failed: %d", error);
+        ESP_LOGE(kTag, "%s decoder open failed: %d",
+                 dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_AAC ? "AAC" : "MP3",
+                 error);
         return nullptr;
     }
     return decoder;
@@ -230,45 +371,76 @@ bool stream_station(std::size_t station, uint32_t generation) {
     }
     radio_ui_set_playback(RadioPlaybackState::Connecting, "正在连接电台");
 
+    StreamHttpContext http_ctx = {};
     esp_http_client_config_t config = {};
     config.url = preset.url;
     config.timeout_ms = 7000;
-    config.buffer_size = 2048;
-    config.buffer_size_tx = 512;
+    config.buffer_size = 4096;
+    config.buffer_size_tx = 1024;
     config.user_agent = "AI-Passport-Radio/1.1.1";
+    config.event_handler = stream_http_event_handler;
+    config.user_data = &http_ctx;
     config.keep_alive_enable = true;
     config.disable_auto_redirect = false;
-    config.max_redirection_count = 4;
-    if (std::strncmp(preset.url, "https://", 8) == 0) {
-        config.crt_bundle_attach = esp_crt_bundle_attach;
-    }
+    config.max_redirection_count = 5;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) {
         ESP_LOGE(kTag, "HTTP client allocation failed");
         return false;
     }
     esp_http_client_set_header(client, "Icy-MetaData", "0");
-    esp_http_client_set_header(client, "Accept", "audio/mpeg,*/*");
+    esp_http_client_set_header(client, "Accept", "audio/aac,audio/mpeg,*/*");
 
     bool played_audio = false;
     esp_audio_simple_dec_handle_t decoder = nullptr;
+    esp_audio_simple_dec_type_t dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
     uint8_t *input = nullptr;
     uint8_t *output = nullptr;
 
     do {
-        if (esp_http_client_open(client, 0) != ESP_OK) {
-            ESP_LOGW(kTag, "Open failed: %s", preset.url);
+        bool connected = false;
+        for (int redirects = 0;
+             redirects <= 5 && request_still_current(generation, station);
+             ++redirects) {
+            http_ctx.content_type[0] = '\0';
+            if (esp_http_client_open(client, 0) != ESP_OK) {
+                ESP_LOGW(kTag, "Open failed: %s", preset.url);
+                break;
+            }
+            esp_http_client_fetch_headers(client);
+            const int status = esp_http_client_get_status_code(client);
+            if (status == 301 || status == 302 || status == 303 ||
+                status == 307 || status == 308) {
+                esp_http_client_close(client);
+                if (esp_http_client_set_redirection(client) != ESP_OK) {
+                    ESP_LOGW(kTag, "Redirect failed for %s (HTTP %d)",
+                             preset.url, status);
+                    break;
+                }
+                continue;
+            }
+            if (status < 200 || status >= 300) {
+                ESP_LOGW(kTag, "HTTP status %d", status);
+                break;
+            }
+            connected = true;
             break;
         }
-        esp_http_client_fetch_headers(client);
-        const int status = esp_http_client_get_status_code(client);
-        if (status < 200 || status >= 300) {
-            ESP_LOGW(kTag, "HTTP status %d", status);
-            break;
+        if (!connected) break;
+
+        char final_url[256] = {};
+        if (esp_http_client_get_url(client, final_url, sizeof(final_url)) != ESP_OK) {
+            final_url[0] = '\0';
+        }
+        dec_type = detect_decoder_from_content_type(http_ctx.content_type);
+        if (dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) {
+            dec_type = detect_decoder_from_url(final_url[0] ? final_url : preset.url);
+        }
+        if (dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) {
+            dec_type = detect_decoder_from_url(preset.url);
         }
 
-        decoder = open_mp3_decoder();
-        if (!decoder) break;
         input = static_cast<uint8_t *>(malloc(kInputSize));
         output = static_cast<uint8_t *>(malloc(kOutputSize));
         if (!input || !output) {
@@ -278,6 +450,7 @@ bool stream_station(std::size_t station, uint32_t generation) {
 
         radio_ui_set_playback(RadioPlaybackState::Buffering, "正在缓冲");
         bool format_ready = false;
+        uint32_t current_sample_rate = 0;
         uint8_t source_channels = 1;
         int empty_reads = 0;
         while (request_still_current(generation, station)) {
@@ -294,6 +467,22 @@ bool stream_station(std::size_t station, uint32_t generation) {
                 continue;
             }
             empty_reads = 0;
+
+            if (!decoder) {
+                if (dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) {
+                    dec_type = detect_decoder_from_bytes(
+                        input, static_cast<std::size_t>(received));
+                }
+                if (dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) {
+                    dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+                }
+                ESP_LOGI(kTag, "Selected %s decoder for %s (Content-Type: %s)",
+                         dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_AAC ? "AAC" : "MP3",
+                         preset.name,
+                         http_ctx.content_type[0] ? http_ctx.content_type : "<none>");
+                decoder = open_audio_decoder(dec_type);
+                if (!decoder) break;
+            }
 
             esp_audio_simple_dec_raw_t raw = {
                 .buffer = input,
@@ -320,7 +509,9 @@ bool stream_station(std::size_t station, uint32_t generation) {
                     break;
                 }
                 if (result != ESP_AUDIO_ERR_OK) {
-                    ESP_LOGW(kTag, "MP3 decode failed: %d", result);
+                    ESP_LOGW(kTag, "%s decode failed: %d",
+                             dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_AAC ? "AAC" : "MP3",
+                             result);
                     raw.len = 0;
                     break;
                 }
@@ -330,22 +521,29 @@ bool stream_station(std::size_t station, uint32_t generation) {
 
                 if (frame.decoded_size > 0) {
                     esp_audio_simple_dec_info_t info = {};
-                    if (!format_ready &&
-                        esp_audio_simple_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
-                        source_channels = std::clamp<uint8_t>(info.channel, 1, 2);
-                        if (info.bits_per_sample != 16 || info.sample_rate < 8000 ||
-                            info.sample_rate > 48000 ||
-                            bsp_audio_set_format(info.sample_rate, 16, 1) != ESP_OK) {
-                            ESP_LOGE(kTag, "Unsupported stream format: %luHz/%ubit/%uch",
+                    if (esp_audio_simple_dec_get_info(decoder, &info) == ESP_AUDIO_ERR_OK) {
+                        const uint8_t channels = std::clamp<uint8_t>(info.channel, 1, 2);
+                        if (!format_ready || info.sample_rate != current_sample_rate ||
+                            channels != source_channels) {
+                            if (info.bits_per_sample != 16 || info.sample_rate < 8000 ||
+                                info.sample_rate > 48000 ||
+                                bsp_audio_set_format(info.sample_rate, 16, 1) != ESP_OK) {
+                                ESP_LOGE(kTag, "Unsupported stream format: %luHz/%ubit/%uch",
+                                         static_cast<unsigned long>(info.sample_rate),
+                                         info.bits_per_sample, channels);
+                                raw.len = 0;
+                                break;
+                            }
+                            source_channels = channels;
+                            current_sample_rate = info.sample_rate;
+                            bsp_audio_set_volume(s_volume.load(std::memory_order_acquire));
+                            format_ready = true;
+                            ESP_LOGI(kTag, "Playing %s (%s) at %luHz/%uch -> mono",
+                                     preset.name,
+                                     dec_type == ESP_AUDIO_SIMPLE_DEC_TYPE_AAC ? "AAC" : "MP3",
                                      static_cast<unsigned long>(info.sample_rate),
-                                     info.bits_per_sample, source_channels);
-                            raw.len = 0;
-                            break;
+                                     source_channels);
                         }
-                        bsp_audio_set_volume(s_volume.load(std::memory_order_acquire));
-                        format_ready = true;
-                        ESP_LOGI(kTag, "Playing %s at %luHz/%uch -> mono", preset.name,
-                                 static_cast<unsigned long>(info.sample_rate), source_channels);
                     }
                     if (format_ready) {
                         const std::size_t mono_bytes =
@@ -453,7 +651,7 @@ bool radio_player_init() {
     radio_ui_set_station(s_station_index.load(), radio_player_station_count(),
                          radio_player_station(s_station_index.load()));
     radio_ui_set_volume(s_volume.load());
-    if (xTaskCreate(player_task, "radio_stream", 7168, nullptr, 6, &s_player_task) != pdPASS) {
+    if (xTaskCreate(player_task, "radio_stream", 10240, nullptr, 6, &s_player_task) != pdPASS) {
         s_player_task = nullptr;
         return false;
     }
@@ -556,6 +754,12 @@ bool radio_player_replace_stations_resuming(const RadioStation *stations,
                  static_cast<unsigned>(radio_player_station_count()));
     }
     return true;
+}
+
+bool radio_player_restore_default_stations_resuming() {
+    return radio_player_replace_stations_resuming(
+        kFallbackStations,
+        sizeof(kFallbackStations) / sizeof(kFallbackStations[0]));
 }
 
 void radio_player_set_volume(uint8_t volume) {

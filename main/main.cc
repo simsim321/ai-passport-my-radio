@@ -54,20 +54,27 @@ enum class SettingsInputMode {
     WifiDeleteConfirm,
 };
 
+enum class CityCatalogMode {
+    BuiltInMalaysia,
+    AutoLocate,
+    ManualCity,
+};
+
 struct CityChoice {
+    CityCatalogMode mode;
     const char *query;
     const char *display;
 };
 
 constexpr CityChoice kCityChoices[] = {
-    {nullptr, "AUTO"},
-    {"北京", "BEIJING"},
-    {"上海", "SHANGHAI"},
-    {"广州", "GUANGZHOU"},
-    {"深圳", "SHENZHEN"},
-    {"长沙", "CHANGSHA"},
-    {"杭州", "HANGZHOU"},
-    {"成都", "CHENGDU"},
+    {CityCatalogMode::BuiltInMalaysia, nullptr, "MALAYSIA"},
+    {CityCatalogMode::AutoLocate, nullptr, "AUTO"},
+    {CityCatalogMode::ManualCity, "北京", "BEIJING"},
+    {CityCatalogMode::ManualCity, "上海", "SHANGHAI"},
+    {CityCatalogMode::ManualCity, "广州", "GUANGZHOU"},
+    {CityCatalogMode::ManualCity, "深圳", "SHENZHEN"},
+    {CityCatalogMode::ManualCity, "杭州", "HANGZHOU"},
+    {CityCatalogMode::ManualCity, "成都", "CHENGDU"},
 };
 
 constexpr uint16_t kSleepTimerMinutes[] = {0, 15, 30, 60, 90};
@@ -101,6 +108,7 @@ uint32_t s_catalog_generation;
 char s_requested_city[16];
 char s_requested_city_display[16];
 
+void activate_builtin_malaysia_catalog();
 void start_local_catalog_search();
 void start_city_catalog_search(const char *city, const char *display);
 void start_remembered_catalog_search();
@@ -125,11 +133,13 @@ std::size_t load_selected_city() {
     return value < count ? value : 0;
 }
 
-// Starts the search for whichever city was last chosen, falling back to
-// automatic detection the first time the radio is used.
+// Starts the catalog for whichever city/channel was last chosen, defaulting to
+// the built-in Malaysian Chinese stations on first boot.
 void start_remembered_catalog_search() {
     const CityChoice &choice = kCityChoices[load_selected_city()];
-    if (choice.query) {
+    if (choice.mode == CityCatalogMode::BuiltInMalaysia) {
+        activate_builtin_malaysia_catalog();
+    } else if (choice.mode == CityCatalogMode::ManualCity && choice.query) {
         start_city_catalog_search(choice.query, choice.display);
     } else {
         start_local_catalog_search();
@@ -578,7 +588,7 @@ void input_task(void *) {
             std::size_t count =
                 s_settings_input_mode == SettingsInputMode::Menu ? 7 : 6;
             if (s_settings_input_mode == SettingsInputMode::City) {
-                count = 8;
+                count = sizeof(kCityChoices) / sizeof(kCityChoices[0]);
             }
             if (s_settings_input_mode == SettingsInputMode::Display ||
                 s_settings_input_mode == SettingsInputMode::WifiMenu ||
@@ -636,12 +646,16 @@ void input_task(void *) {
                     radio_ui_show_settings(RadioSettingsPage::Menu, 2,
                                            radio_player_volume());
                 } else if (s_settings_input_mode == SettingsInputMode::City &&
-                           s_settings_selected < 8) {
+                           s_settings_selected <
+                               sizeof(kCityChoices) / sizeof(kCityChoices[0])) {
                     const CityChoice &choice = kCityChoices[s_settings_selected];
                     save_selected_city(s_settings_selected);
                     s_settings_mode.store(false);
                     radio_ui_show_main();
-                    if (choice.query) {
+                    if (choice.mode == CityCatalogMode::BuiltInMalaysia) {
+                        activate_builtin_malaysia_catalog();
+                    } else if (choice.mode == CityCatalogMode::ManualCity &&
+                               choice.query) {
                         start_city_catalog_search(choice.query, choice.display);
                     } else {
                         start_local_catalog_search();
@@ -744,7 +758,7 @@ void start_sntp_once() {
     if (!s_sntp_started.compare_exchange_strong(expected, true)) return;
     setenv("TZ", "CST-8", 1);
     tzset();
-    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     config.start = true;
     config.server_from_dhcp = false;
     config.renew_servers_after_new_IP = false;
@@ -788,7 +802,7 @@ void catalog_task(void *) {
                                           : (location.city[0] ? location.city
                                                               : location.region));
             } else {
-                radio_ui_set_location(city[0] ? display : "NATIONAL");
+                radio_ui_set_location(city[0] ? display : "MALAYSIA");
                 radio_ui_set_station(
                     radio_player_station_index(), radio_player_station_count(),
                     radio_player_station(radio_player_station_index()));
@@ -831,9 +845,22 @@ void start_catalog_search(const char *city, const char *display) {
                           city && city[0] ? "正在加载城市电台"
                                           : "正在搜索本地电台");
     if (!task_running && !task_available) {
-        radio_ui_set_location(city && city[0] ? display : "NATIONAL");
+        radio_ui_set_location(city && city[0] ? display : "MALAYSIA");
         radio_player_set_network(true);
     }
+}
+
+void activate_builtin_malaysia_catalog() {
+    {
+        std::lock_guard<std::mutex> lock(s_catalog_mutex);
+        ++s_catalog_generation;
+        s_requested_city[0] = '\0';
+        std::snprintf(s_requested_city_display, sizeof(s_requested_city_display),
+                      "%s", "MALAYSIA");
+    }
+    radio_player_restore_default_stations_resuming();
+    radio_ui_set_location("MALAYSIA");
+    radio_player_set_network(s_connected.load(std::memory_order_acquire));
 }
 
 void start_local_catalog_search() {

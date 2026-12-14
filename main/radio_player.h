@@ -38,5 +38,6 @@ bool radio_player_replace_stations(const RadioStation *stations, std::size_t cou
 // when the new catalog still offers it, so a restart resumes where it left off.
 bool radio_player_replace_stations_resuming(const RadioStation *stations,
                                            std::size_t count);
+bool radio_player_restore_default_stations_resuming();
 void radio_player_set_volume(uint8_t volume);
 uint8_t radio_player_volume();

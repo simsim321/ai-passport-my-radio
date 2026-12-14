@@ -130,10 +130,10 @@ std::size_t s_settings_selected;
 std::size_t s_settings_row_count;
 std::size_t s_station_index;
 std::size_t s_station_count = 1;
-char s_station_name_text[64] = "清晨音乐";
-char s_station_description_text[96] = "轻松音乐 · 网络直播";
+char s_station_name_text[64] = "988 FM";
+char s_station_description_text[96] = "粤语音乐 · 新闻资讯";
 char s_network_detail[64] = "等待网络";
-char s_location_text[48] = "NATIONAL";
+char s_location_text[48] = "MALAYSIA";
 char s_playback_detail[64] = "准备播放";
 RadioPlaybackState s_playback_state = RadioPlaybackState::Stopped;
 std::atomic<uint32_t> s_level_generation{0};
@@ -480,10 +480,10 @@ void build_main() {
                                   &lv_font_montserrat_14);
     s_sleep_timer = make_label(s_main_group, "", 115, 48, 112, kAmber);
     lv_obj_set_style_text_align(s_sleep_timer, LV_TEXT_ALIGN_RIGHT, 0);
-    s_station_name = make_label(s_main_group, "清晨音乐", 12, 70, 216, kText,
+    s_station_name = make_label(s_main_group, "988 FM", 12, 70, 216, kText,
                                 &radio_font_title);
     set_centered(s_station_name);
-    s_station_description = make_label(s_main_group, "轻松音乐 · 网络直播",
+    s_station_description = make_label(s_main_group, "粤语音乐 · 新闻资讯",
                                        12, 105, 216, kMuted);
     set_centered(s_station_description);
 
@@ -676,7 +676,7 @@ void build_settings(RadioSettingsPage page, std::size_t selected, uint8_t volume
         "音量", "城市电台", "定时播放", "屏幕设置", "网络设置", "蓝牙", "返回",
     };
     static constexpr const char *kCityItems[] = {
-        "自动定位", "北京", "上海", "广州", "深圳", "长沙", "杭州", "成都",
+        "MALAYSIA", "自动定位", "北京", "上海", "广州", "深圳", "杭州", "成都",
     };
     static constexpr const char *kSleepTimerItems[] = {
         "无定时", "15 分钟", "30 分钟", "60 分钟", "90 分钟", "返回",
@@ -1171,7 +1171,7 @@ void radio_ui_set_network(bool connected, const char *detail) {
 
 void radio_ui_set_location(const char *location) {
     std::snprintf(s_location_text, sizeof(s_location_text), "%s",
-                  location && location[0] ? location : "NATIONAL");
+                  location && location[0] ? location : "MALAYSIA");
     if (!s_screen || !bsp_lvgl_lock(250)) return;
     if (s_location) lv_label_set_text(s_location, s_location_text);
     bsp_lvgl_unlock();
