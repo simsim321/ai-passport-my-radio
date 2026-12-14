@@ -104,9 +104,11 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Build firmware and merge full.bin
+        shell: bash
         run: |
-          set -euo pipefail
+          set -eo pipefail
           . /opt/esp/idf/export.sh
+          set -u
 
           rm -f sdkconfig
           idf.py set-target esp32c3
@@ -115,7 +117,11 @@ jobs:
           grep -q '^CONFIG_AUDIO_DECODER_AAC_SUPPORT=y$' sdkconfig
           grep -q '^CONFIG_AUDIO_DECODER_MP3_SUPPORT=y$' sdkconfig
 
-          idf.py build
+          if ! idf.py build 2>&1 | tee /tmp/idf-build.log; then
+            err_msg="$(tail -n 30 /tmp/idf-build.log | tr '\n' ' ' | cut -c1-900)"
+            echo "::error::idf.py build failed: ${err_msg}"
+            exit 1
+          fi
 
           echo "=== build/flash_args ==="
           cat build/flash_args
